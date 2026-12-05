@@ -40,6 +40,7 @@ class CampusRetriever:
             chroma_dir: str = DEFAULT_CHROMA_DIR,
             collection_name: str = DEFAULT_COLLECTION_NAME,
             rebuild_index: bool = False,
+
     ):
         self.handbook_path = handbook_path
         self.chunk_size = chunk_size
@@ -50,6 +51,9 @@ class CampusRetriever:
         #chuncking the document file
         raw_text = load_handbook(self.handbook_path)
         self.chunks: List[Dict[str,str]] = self._chunk_text(raw_text)
+
+        #flat dictionary or map for stage 2
+        self.chunk_map: Dict[str,str] = { c["id"] : c["text"] for c in self.chunks}
 
         """loading the embedding model for chromadb (semantic) index"""
         self.embedding_model = SentenceTransformer(EMBEDDING_MODEL_NAME)
@@ -108,6 +112,115 @@ class CampusRetriever:
 
         return collection
 
+    """ stage 2 searching methods"""
+    def keyword_search(self, query: str, k: int = 3) -> List[Dict]:
+        #return the top 3 searches using BM25
+        query_tokens = tokenize(query)
+        if not query_tokens:
+            return []
+
+        scores = self.bm25.get_scores(query_tokens)
+        ranked_indices = sorted(
+            range(len(scores)),
+            key = lambda idx: scores[idx],
+            reverse = True
+        )
+
+        results = []
+        for idx in ranked_indices:
+            score = float(scores[idx])
+            if score <= 0:
+                break
+            results.append(
+                {
+                    "id": self.chunks[idx]["id"],
+                    "text": self.chunks[idx]["text"],
+                    "score": round(score, 4),
+                }
+            )
+            if len(results) == k:
+                break
+        return results
+
+    def semantic_search(self, query: str,k: int = 3) -> List[Dict]:
+        #returns top 3 searches using semantic search 
+        n_results = min(k , len(self.chunks))
+        query_embedding = self.embedding_model.encode(
+            [query], show_progress_bar=False
+        ).tolist()
+
+        raw = self.collection.query(
+            query_embeddings = query_embedding,
+            n_results = n_results,
+            include = ["documents",'distances'],
+        )
+
+        ids = raw["ids"][0]
+        docs = raw["documents"][0]
+        distances = raw["distances"][0]
+
+        results = []
+        for cid, doc ,dist in zip(ids,docs,distances):
+            #chorma returns cosine distance
+            #we convert it to similarity as in the oops assignment
+            similarity = 1.0 - float(dist)
+            results.append(
+                {
+                    "id": cid,
+                    "text": doc,
+                    "score": round(similarity,4)
+                }
+            )
+        return results
+
+    def hybrid_search(
+            self,
+            query: str,
+            k: int = 3,
+            rrf_k: int = 60,
+            candidate_k: int = 10,
+    ) -> List[Dict]:
+        #gives the best ranking search of both the previos ones
+        pool_size = min(max(candidate_k, k), len(self.chunks))
+        kw_results = self.keyword_search(query, k = pool_size)
+        sem_results = self.semantic_search(query, k = pool_size)
+
+        rrf_scores: Dict[str ,float] = {}
+
+        for rank,item in enumerate(kw_results, start = 1):
+            cid = item["id"]
+            rrf_scores[cid] = rrf_scores.get(cid,0.0) + 1.0/(rrf_k + rank)
+
+        for rank, item in enumerate(sem_results, start = 1):
+            cid = item["id"]
+            rrf_scores[cid] = rrf_scores.get(cid,0.0) + 1.0/(rrf_k + rank)
+
+
+        ranked_ids = sorted(
+            rrf_scores.keys(),
+            key = lambda cid : rrf_scores[cid],
+            reverse = True,
+        )[:k]
+
+        return [
+            {
+                "id": cid,
+                "text": self.chunk_map[cid],
+                "score": round(rrf_scores[cid], 4),
+            } for cid in ranked_ids
+        ]
+
+#a formatting function
+def print_results(label: str, results: List[Dict]) -> None:
+    print(f"\n  [{label}]")
+    if not results:
+        print("    (no matching chunks)")
+        return
+    for rank, item in enumerate(results, start=1):
+        snippet = item["text"]
+        print(f"    {rank}. {item['id']} (score={item['score']}): {snippet}")
+
+
 if __name__ == "__main__":
 
     retriever = CampusRetriever(
@@ -124,4 +237,20 @@ if __name__ == "__main__":
     for sample in retriever.chunks[3:6]:
         print(f"\n[{sample['id']}] ({len(sample['text'])} chars)")
         print(sample["text"])
+
+    print("\nTESTING..........\n")
+    test_queries = {
+        "Q1 (Exact-match)": "what does form f0.4 does",
+        "Q2 (Conceptual/Paraphrased)": "what happens if somebody fights in a classroom",
+        "Q3 (Mixed)": "what happens if i fail in a test that is i get FF as mentioned in section 5.3",
+        "Q4 (Standard factual)": "what is the motto of the institute",
+    }
+
+    for label, query in test_queries.items():
+        print("\n" + "=" * 70)
+        print(f"{label}: {query}")
+        print("=" * 70)
+        print_results("Keyword (BM25)", retriever.keyword_search(query, k=3))
+        print_results("Semantic (ChromaDB)", retriever.semantic_search(query, k=3))
+        print_results("Hybrid (RRF)", retriever.hybrid_search(query, k=3))
 
